@@ -252,7 +252,7 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
     memcpy(ctx->hdrl.type, "hdrl", 4);
     fwrite(&ctx->hdrl, sizeof(ctx->hdrl), 1, ctx->f);
 
-    ctx->frame_count_pos = ftell(ctx->f) + 32;
+    ctx->frame_count_pos = ftell(ctx->f) + offsetof(avih_chunk, total_frames);
     memcpy(ctx->avih.id, "avih", 4);
     ctx->avih.size = 56;
     ctx->avih.microsec_per_frame = 1000000 / fps;
@@ -273,7 +273,7 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
     memcpy(ctx->strl.type, "strl", 4);
     fwrite(&ctx->strl, sizeof(ctx->strl), 1, ctx->f);
 
-    ctx->length_pos = ftell(ctx->f) + 44;
+    ctx->length_pos = ftell(ctx->f) + offsetof(strh_chunk, length);
     memcpy(ctx->strh.id, "strh", 4);
     ctx->strh.size = 56;
     memcpy(ctx->strh.type, "vids", 4);
