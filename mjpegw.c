@@ -219,6 +219,9 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
 {
     mjpegw_context* ctx = NULL;
 
+    if (width == 0 || height == 0 || fps == 0)
+        return NULL;
+
     // use user allocator or default
     mjpegw_mem_interface allocator = mem ? *mem : default_allocator();
 
@@ -248,7 +251,7 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
     fwrite(&ctx->riff, sizeof(ctx->riff), 1, ctx->f);
 
     memcpy(ctx->hdrl.list, "LIST", 4);
-    ctx->hdrl.size = 188;
+    ctx->hdrl.size = sizeof(avih_chunk) + sizeof(avi_stream_list) + sizeof(strh_chunk) + sizeof(strf_chunk);
     memcpy(ctx->hdrl.type, "hdrl", 4);
     fwrite(&ctx->hdrl, sizeof(ctx->hdrl), 1, ctx->f);
 
@@ -262,7 +265,7 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
     ctx->avih.total_frames = 0; // patch later
     ctx->avih.initial_frames = 0;
     ctx->avih.streams = 1;
-    ctx->avih.suggested_buffer_size = ctx->width*ctx->height*3;
+    ctx->avih.suggested_buffer_size = (uint32_t)((uint64_t)ctx->width * ctx->height * 3u);
     ctx->avih.width = width;
     ctx->avih.height = height;
     fwrite(&ctx->avih, sizeof(ctx->avih), 1, ctx->f);
@@ -286,7 +289,7 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
     ctx->strh.rate = fps;
     ctx->strh.start = 0;
     ctx->strh.length = 0; // patch later
-    ctx->strh.suggested_buffer_size = ctx->width*ctx->height*3;
+    ctx->strh.suggested_buffer_size = (uint32_t)((uint64_t)ctx->width * ctx->height * 3u);
     ctx->strh.quality = -1;
     ctx->strh.sample_size = 0;
     ctx->strh.frame.left = 0;
@@ -328,6 +331,14 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
 
     ctx->jpeg_capacity = width*height;
     ctx->jpeg_data = ctx->mem.malloc_fn(ctx->jpeg_capacity, ctx->mem.user);
+    if (!ctx->jpeg_data)
+    {
+        fclose(ctx->f);
+        if (ctx->idx)
+            ctx->mem.free_fn(ctx->idx, ctx->mem.user);
+        ctx->mem.free_fn(ctx, ctx->mem.user);
+        return NULL;
+    }
     ctx->jpeg_size = 0;
 
     return ctx;
@@ -338,11 +349,16 @@ void jpeg_write_func(void* context, void* data, int size)
 {
     mjpegw_context *ctx = (mjpegw_context*) context;
 
-    if ((ctx->jpeg_size + size) >= ctx->jpeg_capacity)
+    uint32_t needed = ctx->jpeg_size + (uint32_t)size;
+    if (needed >= ctx->jpeg_capacity)
     {
-        ctx->jpeg_data = ctx->mem.realloc_fn(ctx->jpeg_data, ctx->jpeg_capacity, ctx->jpeg_size * 2, ctx->mem.user);
-        assert(ctx->jpeg_data);
-        ctx->jpeg_capacity *= 2;
+        uint32_t new_capacity = ctx->jpeg_capacity * 2u;
+        if (new_capacity < needed)
+            new_capacity = needed;
+        void* new_data = ctx->mem.realloc_fn(ctx->jpeg_data, ctx->jpeg_capacity, new_capacity, ctx->mem.user);
+        assert(new_data != NULL);
+        ctx->jpeg_data = new_data;
+        ctx->jpeg_capacity = new_capacity;
     }
 
     uint8_t* ptr = (uint8_t*) ctx->jpeg_data;
@@ -355,6 +371,9 @@ void jpeg_write_func(void* context, void* data, int size)
 //-----------------------------------------------------------------------------------------------------------------------------
 void mjpegw_add_frame(mjpegw_context *ctx, const void* pixels, const int quality)
 {
+    if (quality < 1 || quality > 3)
+        return;
+
     ctx->jpeg_size = 0;
 
     tje_encode_with_func(jpeg_write_func, ctx, quality, ctx->width, ctx->height, 4, (const unsigned char*)pixels);
@@ -410,8 +429,15 @@ void mjpegw_close(mjpegw_context *ctx)
     fseek(ctx->f, ctx->length_pos, SEEK_SET);
     fwrite(&ctx->frame_count, sizeof(uint32_t), 1, ctx->f);
 
-    // write idx1 chunk
-    fseek(ctx->f, 0, SEEK_END); 
+    // patch movi LIST size (frames only, not including idx1)
+    fseek(ctx->f, 0, SEEK_END);
+    long end_of_frames = ftell(ctx->f);
+    fseek(ctx->f, ctx->movi_pos + 4, SEEK_SET);
+    uint32_t movi_size = (uint32_t)(end_of_frames - (ctx->movi_pos + sizeof(movi_header)));
+    fwrite(&movi_size, sizeof(uint32_t), 1, ctx->f);
+
+    // write idx1 chunk (after the movi LIST, as a sibling of it)
+    fseek(ctx->f, 0, SEEK_END);
     idx1_header idxh = {0};
     memcpy(idxh.id, "idx1", 4);
     idxh.size = ctx->idx_count * sizeof(idx1_entry);
@@ -420,13 +446,8 @@ void mjpegw_close(mjpegw_context *ctx)
     if (ctx->idx_count)
         fwrite(ctx->idx, sizeof(idx1_entry), ctx->idx_count, ctx->f);
 
-    // patch movi LIST size
-    long cur_pos = ftell(ctx->f);
-    fseek(ctx->f, ctx->movi_pos + 4, SEEK_SET);
-    uint32_t movi_size = (uint32_t)(cur_pos - (ctx->movi_pos + 8));
-    fwrite(&movi_size, sizeof(uint32_t), 1, ctx->f);
-
     // patch RIFF size
+    long cur_pos = ftell(ctx->f);
     fseek(ctx->f, ctx->riff_pos + 4, SEEK_SET);
     uint32_t riff_size = (uint32_t)(cur_pos - (ctx->riff_pos + 8));
     fwrite(&riff_size, sizeof(uint32_t), 1, ctx->f);
